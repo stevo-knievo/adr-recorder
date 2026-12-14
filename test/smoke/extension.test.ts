@@ -13,7 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const EXT = new URL("../../src/pi/index.ts", import.meta.url).pathname;
+const EXT = new URL("../../index.ts", import.meta.url).pathname;
 const skip = process.env.SKIP_PI_TESTS === "1";
 const skipModel = skip || process.env.SKIP_MODEL_TESTS === "1";
 const PI = skip ? "pi" : execFileSync("sh", ["-c", "command -v pi"], { encoding: "utf8" }).trim();

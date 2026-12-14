@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, opendirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { RepoConfig } from "./config.ts";
@@ -46,6 +46,7 @@ const SKIP_DIRS = new Set([
 	"testdata",
 ]);
 const MAX_DEPTH = 6;
+const MAX_DISCOVERY_ENTRIES = 20_000;
 
 export type LayoutSource = "config" | "adr-tools" | "log4brains" | "known" | "none";
 export type Numbering = "sequential" | "date";
@@ -67,6 +68,7 @@ export interface Layout {
 	backlogDir: string;
 	/** Main folder first, then nested package folders (monorepos). */
 	folders: AdrFolder[];
+	discoveryLimited?: boolean;
 	numbering: Numbering;
 	template?: string;
 	templateKind?: TemplateKind;
@@ -84,12 +86,20 @@ function isDir(p: string): boolean {
 	}
 }
 
-function hasMarkdown(dir: string): boolean {
+function hasMarkdown(path: string, takeEntry = () => true): boolean {
 	try {
-		return readdirSync(dir).some((f) => f.toLowerCase().endsWith(".md"));
+		const dir = opendirSync(path);
+		try {
+			for (let entry = dir.readSync(); entry && takeEntry(); entry = dir.readSync()) {
+				if (entry.name.toLowerCase().endsWith(".md")) return true;
+			}
+		} finally {
+			dir.closeSync();
+		}
 	} catch {
 		return false;
 	}
+	return false;
 }
 
 /** Resolve a relative path segment by segment, ignoring case. Returns the real spelling. */
@@ -147,36 +157,48 @@ function findMainAdrDir(root: string, cfg: RepoConfig): { dir: string; source: L
 }
 
 /** ADR folders inside packages, e.g. services/billing/docs/adr. */
-function findNestedAdrDirs(root: string, mainDir: string, ignore: string[] = []): AdrFolder[] {
-	const out: AdrFolder[] = [];
+function findNestedAdrDirs(root: string, mainDir: string, ignore: string[], maxEntries: number) {
+	const folders: AdrFolder[] = [];
 	const suffixes = KNOWN_ADR_DIRS.map((k) => k.toLowerCase());
+	let remaining = maxEntries;
+	let limited = false;
+	const takeEntry = () => {
+		if (remaining-- > 0) return true;
+		limited = true;
+		return false;
+	};
 	const walk = (abs: string, depth: number) => {
-		if (depth > MAX_DEPTH) return;
-		let entries: string[];
+		let dir: ReturnType<typeof opendirSync>;
 		try {
-			entries = readdirSync(abs);
+			dir = opendirSync(abs);
 		} catch {
 			return;
 		}
-		for (const name of entries) {
-			if (SKIP_DIRS.has(name) || name.startsWith(".")) continue;
-			const child = join(abs, name);
-			if (!isDir(child)) continue;
-			const rel = posix(relative(root, child));
-			if (ignore.some((g) => rel === g || matchesGlob(rel, g))) continue;
-			const lower = rel.toLowerCase();
-			const suffix = suffixes.find((s) => lower.endsWith(`/${s}`));
-			if (suffix && rel !== mainDir && hasMarkdown(child)) {
-				const scope = rel.slice(0, rel.length - suffix.length - 1);
-				out.push({ dir: rel, backlog: `${rel}/_backlog`, scope });
-				continue; // don't descend into an ADR folder
+		try {
+			for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+				if (!takeEntry()) return;
+				const name = entry.name;
+				if (!entry.isDirectory() || SKIP_DIRS.has(name) || name.startsWith(".")) continue;
+				const child = join(abs, name);
+				const rel = posix(relative(root, child));
+				if (rel === mainDir || ignore.some((g) => rel === g || matchesGlob(rel, g))) continue;
+				if (existsSync(join(child, ".git"))) continue;
+				const lower = rel.toLowerCase();
+				const suffix = suffixes.find((s) => lower.endsWith(`/${s}`));
+				if (suffix && hasMarkdown(child, takeEntry)) {
+					const scope = rel.slice(0, rel.length - suffix.length - 1);
+					folders.push({ dir: rel, backlog: `${rel}/_backlog`, scope });
+					continue;
+				}
+				if (!limited && depth < MAX_DEPTH) walk(child, depth + 1);
+				if (limited) return;
 			}
-			if (rel === mainDir) continue;
-			walk(child, depth + 1);
+		} finally {
+			dir.closeSync();
 		}
 	};
 	walk(root, 0);
-	return out.sort((a, b) => a.dir.localeCompare(b.dir));
+	return { folders: folders.sort((a, b) => a.dir.localeCompare(b.dir)), limited };
 }
 
 export function adrFiles(absDir: string): string[] {
@@ -285,12 +307,28 @@ function resolveTargets(root: string, cfg: RepoConfig): Record<DocTarget, string
 	};
 }
 
-export function resolveLayout(root: string, cfg: RepoConfig = {}): Layout {
+export interface LayoutOptions {
+	conventions?: boolean;
+	nested?: boolean;
+	maxEntries?: number;
+}
+
+export function resolveLayout(
+	root: string,
+	cfg: RepoConfig = {},
+	options: LayoutOptions = {},
+): Layout {
 	const abs = resolve(root);
-	const { dir, source } = findMainAdrDir(abs, cfg);
+	const { dir, source } =
+		options.conventions === false && !cfg.adr_dir
+			? { dir: DEFAULT_ADR_DIR, source: "none" as const }
+			: findMainAdrDir(abs, cfg);
 	const backlogDir = cfg.backlog_dir ? posix(cfg.backlog_dir) : `${dir}/_backlog`;
 	const main: AdrFolder = { dir, backlog: backlogDir, scope: "" };
-	const nested = findNestedAdrDirs(abs, dir, cfg.ignore);
+	const nested =
+		options.nested === false
+			? { folders: [], limited: false }
+			: findNestedAdrDirs(abs, dir, cfg.ignore ?? [], options.maxEntries ?? MAX_DISCOVERY_ENTRIES);
 	const files = adrFiles(join(abs, dir));
 	const template = findTemplate(abs, dir, cfg);
 	let templateKind: TemplateKind | undefined;
@@ -312,7 +350,8 @@ export function resolveLayout(root: string, cfg: RepoConfig = {}): Layout {
 		source,
 		adrDir: dir,
 		backlogDir,
-		folders: [main, ...nested],
+		folders: [main, ...nested.folders],
+		...(nested.limited ? { discoveryLimited: true } : {}),
 		numbering,
 		template,
 		templateKind,

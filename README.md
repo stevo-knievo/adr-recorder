@@ -31,7 +31,7 @@ cd adr-recorder && npm install
 pi install .
 ```
 
-To try a clone for one run only: `pi -e ./src/pi/index.ts`.
+To try a clone for one run only: `pi -e ./index.ts`.
 
 When active, the status line shows `ADR rec ●`, or `ADR rec ● 3` once this
 session has three notes.
@@ -147,12 +147,18 @@ The recorder is on in a repo that has an ADR folder, in folders matching
 exchange and writes a note if a decision was made. Classification goes
 through pi's own providers, using `classifier_model`.
 
+Pi searches Git repositories for ADR folders in the background. Outside Git, set
+`adr_dir` or use `/adr discover` to search. An explicit `adr_dir` skips the
+automatic search for nested ADR folders. If the search reaches its limit,
+set `adr_dir` or add `ignore` paths.
+
 | Command               | What it does                                                                                                                                             |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/adr status`         | layout, models, notes so far                                                                                                                             |
 | `/adr on`, `/adr off` | turn it on or off for this session (kept on resume). In a repo with no ADR folder, `on` asks where ADRs should live and saves it in `.adr-recorder.yaml` |
 | `/adr note <text>`    | record a decision by hand, no model call                                                                                                                 |
 | `/adr scan`           | look at the whole session, for sessions where it was off                                                                                                 |
+| `/adr discover`       | search for ADR folders, including nested folders                                                                                                         |
 | `/adr review`         | ask the agent to start a reviewer sub-agent on the backlog                                                                                               |
 
 ## In Claude Code

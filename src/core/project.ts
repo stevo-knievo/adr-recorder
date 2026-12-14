@@ -23,14 +23,23 @@ export interface Project {
 	layout: Layout;
 }
 
-export function loadProject(cwd: string, env: ConfigEnv): Project {
-	const root = findGitRoot(cwd) ?? cwd;
+export function loadProject(
+	cwd: string,
+	env: ConfigEnv,
+	discovery: "full" | "automatic" = "full",
+): Project {
+	const gitRoot = findGitRoot(cwd);
+	const root = gitRoot ?? cwd;
 	const loaded = loadConfig(env, root);
+	const repo = loaded.config.repo;
 	return {
 		root,
 		config: loaded.config,
 		configErrors: loaded.errors,
-		layout: resolveLayout(root, loaded.config.repo),
+		layout: resolveLayout(root, repo, {
+			conventions: discovery === "full" || Boolean(gitRoot),
+			nested: discovery === "full" || (Boolean(gitRoot) && !repo.adr_dir),
+		}),
 	};
 }
 

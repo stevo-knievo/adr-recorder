@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,6 +12,7 @@ import {
 	readTitle,
 	resolveLayout,
 } from "../../src/core/layout.ts";
+import { loadProject } from "../../src/core/project.ts";
 import { repoFixture, tempRepo } from "../helpers.ts";
 
 describe("resolveLayout", () => {
@@ -106,6 +107,22 @@ describe("resolveLayout", () => {
 		]);
 	});
 
+	it("nested discovery skips directory links and other Git repositories", () => {
+		const root = tempRepo("monorepo");
+		symlinkSync(repoFixture("docs-adr"), join(root, "linked"), "junction");
+		writeFileSync(join(root, "packages", "ui", ".git"), "gitdir: ../other\n");
+		expect(resolveLayout(root).folders.map((f) => f.dir)).toEqual([
+			"docs/adr",
+			"services/billing/docs/adr",
+		]);
+	});
+
+	it("marks incomplete discovery when it reaches the entry limit", () => {
+		const layout = resolveLayout(repoFixture("monorepo"), {}, { maxEntries: 0 });
+		expect(layout.discoveryLimited).toBe(true);
+		expect(layout.folders.map((f) => f.dir)).toEqual(["docs/adr"]);
+	});
+
 	it("nested search skips fixture folders and configured ignores", () => {
 		const root = tempRepo("monorepo");
 		mkdirSync(join(root, "test", "fixtures", "x", "docs", "adr"), { recursive: true });
@@ -114,6 +131,27 @@ describe("resolveLayout", () => {
 		expect(dirs()).not.toContain("test/fixtures/x/docs/adr");
 		expect(dirs({ ignore: ["packages/**"] })).toEqual(["docs/adr", "services/billing/docs/adr"]);
 		expect(dirs({ ignore: ["services/billing"] })).toEqual(["docs/adr", "packages/ui/doc/adrs"]);
+	});
+});
+
+describe("automatic project discovery", () => {
+	it("skips conventions and nested folders outside Git unless requested", () => {
+		const root = tempRepo("monorepo");
+		const env = { home: root, env: {} };
+		const layout = loadProject(root, env, "automatic").layout;
+		expect(hasAdrFolder(layout)).toBe(false);
+		expect(layout.folders).toHaveLength(1);
+		expect(loadProject(root, env, "full").layout.folders).toHaveLength(3);
+	});
+
+	it("uses an explicit ADR path without scanning nested folders", () => {
+		const root = tempRepo("monorepo");
+		const env = { home: root, env: {} };
+		writeFileSync(join(root, ".adr-recorder.yaml"), "adr_dir: docs/adr\n");
+		expect(loadProject(root, env, "automatic").layout.source).toBe("config");
+		mkdirSync(join(root, ".git"));
+		expect(loadProject(root, env, "automatic").layout.folders).toHaveLength(1);
+		expect(loadProject(root, env, "full").layout.folders).toHaveLength(3);
 	});
 });
 

@@ -13,7 +13,6 @@ import { piSessionFromBranch } from "../core/harness/pi.ts";
 import { nodeSystem } from "../core/launch/system.ts";
 import { hasAdrFolder } from "../core/layout.ts";
 import {
-	loadProject,
 	type Project,
 	projectEnablement,
 	sessionNotes,
@@ -27,12 +26,15 @@ import { statusText } from "../core/status.ts";
 import { toExchanges } from "../core/transcript.ts";
 import type { Session } from "../core/types.ts";
 import { createPiClassifier } from "./classifier.ts";
+import { discoverProject } from "./discovery.ts";
 
 const KEY = "adr-recorder";
 const SHUTDOWN_WAIT_MS = 10_000;
 
 interface State {
-	project: Project;
+	project?: Project;
+	discovery?: Promise<boolean>;
+	lifetime: AbortController;
 	sessionId: string;
 	/** /adr on (true), /adr off (false), or unset. Stored in the session. */
 	override?: boolean;
@@ -43,6 +45,12 @@ interface State {
 	reviewRequested: boolean;
 	warned: Set<string>;
 	classifier?: Classifier;
+}
+
+type ReadyState = State & { project: Project };
+
+function ready(st: State): st is ReadyState {
+	return st.project !== undefined && !st.lifetime.signal.aborted;
 }
 
 const home = homedir();
@@ -84,7 +92,7 @@ function load(ctx: ExtensionContext): State {
 	const session = branchSession(ctx);
 	const exchanges = toExchanges(session.turns);
 	return {
-		project: loadProject(ctx.cwd, configEnv()),
+		lifetime: new AbortController(),
 		sessionId: session.id,
 		override: readOverride(ctx),
 		reviewChild:
@@ -96,17 +104,17 @@ function load(ctx: ExtensionContext): State {
 	};
 }
 
-const enablement = (st: State) =>
+const enablement = (st: ReadyState) =>
 	projectEnablement(st.project, { override: st.override, reviewChild: st.reviewChild });
-const notesOf = (st: State) => sessionNotes(st.project, "pi", st.sessionId);
+const notesOf = (st: ReadyState) => sessionNotes(st.project, "pi", st.sessionId);
 
 function warnOnce(st: State, ctx: ExtensionContext, key: string, msg: string) {
-	if (st.warned.has(key) || !ctx.hasUI) return;
+	if (st.lifetime.signal.aborted || st.warned.has(key) || !ctx.hasUI) return;
 	st.warned.add(key);
 	ctx.ui.notify(msg, "warning");
 }
 
-function getClassifier(st: State, ctx: ExtensionContext): Classifier | undefined {
+function getClassifier(st: ReadyState, ctx: ExtensionContext): Classifier | undefined {
 	if (st.classifier) return st.classifier;
 	const { config } = st.project;
 	const missing = missingSettings(config, { needEndpoint: false });
@@ -127,9 +135,8 @@ function getClassifier(st: State, ctx: ExtensionContext): Classifier | undefined
 	return st.classifier;
 }
 
-function refreshStatus(st: State | undefined, ctx: ExtensionContext) {
-	if (!ctx.hasUI) return;
-	if (!st) return ctx.ui.setStatus(KEY, undefined);
+function refreshStatus(st: State, ctx: ExtensionContext) {
+	if (!ctx.hasUI || !ready(st)) return;
 	const on = enablement(st).enabled;
 	ctx.ui.setStatus(KEY, statusText(on, on ? notesOf(st).length : 0));
 }
@@ -141,7 +148,7 @@ function track<T>(st: State, p: Promise<T>): Promise<T> {
 }
 
 async function capture(
-	st: State,
+	st: ReadyState,
 	ctx: ExtensionContext,
 	opts: { all: boolean },
 ): Promise<ExchangeResult[]> {
@@ -161,21 +168,45 @@ async function capture(
 	return results;
 }
 
-function notifyReviews(st: State, ctx: ExtensionContext) {
+function notifyReviews(st: ReadyState, ctx: ExtensionContext) {
 	if (!ctx.hasUI || st.reviewChild) return;
 	const report = takeNewReviewReport(st.project, stateDir());
 	if (report) ctx.ui.notify(reviewReadyMessage(report), "info");
 }
 
-const SUBCOMMANDS = ["on", "off", "status", "note", "scan", "review"];
+function startDiscovery(st: State, ctx: ExtensionContext, mode: "automatic" | "full") {
+	const signal = st.lifetime.signal;
+	const task = discoverProject(ctx.cwd, mode, signal)
+		.then((project) => {
+			if (signal.aborted) return false;
+			st.project = project;
+			refreshStatus(st, ctx);
+			if (ctx.hasUI && project.layout.discoveryLimited) {
+				ctx.ui.notify(
+					"ADR discovery reached its scan limit. Set adr_dir or add ignore paths.",
+					"warning",
+				);
+			}
+			if (ready(st)) notifyReviews(st, ctx);
+			return true;
+		})
+		.catch((error: unknown) => {
+			warnOnce(st, ctx, `discovery:${mode}`, `ADR discovery: ${String(error)}`);
+			return false;
+		});
+	st.discovery = task;
+	return task;
+}
+
+const SUBCOMMANDS = ["on", "off", "status", "note", "scan", "review", "discover"];
 
 export default function adrRecorder(pi: ExtensionAPI) {
 	let st: State | undefined;
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", (_event, ctx) => {
+		st?.lifetime.abort();
 		st = load(ctx);
-		refreshStatus(st, ctx);
-		notifyReviews(st, ctx);
+		void startDiscovery(st, ctx, "automatic");
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -194,7 +225,9 @@ export default function adrRecorder(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		const s = st;
-		if (!s || !enablement(s).enabled) return;
+		if (!s) return;
+		await s.discovery;
+		if (!ready(s) || !enablement(s).enabled) return;
 		await track(s, capture(s, ctx, { all: false }));
 		refreshStatus(s, ctx);
 	});
@@ -202,16 +235,18 @@ export default function adrRecorder(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (event, ctx) => {
 		const s = st;
 		if (!s) return;
+		const project = s.project;
+		s.lifetime.abort();
 		if (s.pending.size) {
 			await Promise.race([
 				Promise.allSettled([...s.pending]),
 				new Promise((r) => setTimeout(r, SHUTDOWN_WAIT_MS)),
 			]);
 		}
-		if (event.reason !== "quit" || s.reviewChild || !enablement(s).enabled) return;
+		if (event.reason !== "quit" || !project || !enablement({ ...s, project }).enabled) return;
 		try {
 			await reviewOnExit({
-				project: s.project,
+				project,
 				harness: "pi",
 				sessionId: s.sessionId,
 				sys: nodeSystem(),
@@ -230,11 +265,14 @@ export default function adrRecorder(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("adr", {
-		description: "ADR recorder: on | off | status | note <text> | scan | review",
+		description: "ADR recorder: on | off | status | note <text> | scan | review | discover",
 		getArgumentCompletions: (prefix) =>
 			SUBCOMMANDS.filter((c) => c.startsWith(prefix.trim())).map((c) => ({ value: c, label: c })),
 		handler: async (args, ctx) => {
-			if (!st) st = load(ctx);
+			if (!st) {
+				st = load(ctx);
+				void startDiscovery(st, ctx, "automatic");
+			}
 			const s = st;
 			const [sub = "status", ...restParts] = args.trim().split(/\s+/);
 			const rest = args.trim().slice(sub.length).trim() || restParts.join(" ");
@@ -242,6 +280,25 @@ export default function adrRecorder(pi: ExtensionAPI) {
 				if (ctx.hasUI) ctx.ui.notify(msg, type);
 				else process.stdout.write(`${msg}\n`);
 			};
+			if (sub === "off") {
+				s.override = false;
+				pi.appendEntry(KEY, { enabled: false });
+				refreshStatus(s, ctx);
+				return;
+			}
+			await s.discovery;
+			if (s.lifetime.signal.aborted) return;
+			if (sub === "discover") {
+				const found = await startDiscovery(s, ctx, "full");
+				if (found && ready(s)) {
+					say(`ADR folders: ${s.project.layout.folders.map((f) => f.dir).join(", ")}`);
+				}
+				if (!found && !ctx.hasUI && !s.lifetime.signal.aborted)
+					say("ADR discovery failed.", "warning");
+				return;
+			}
+			if (!ready(s))
+				return say("ADR layout is unavailable. Use /adr discover to try again.", "warning");
 			switch (sub) {
 				case "status":
 					say(
@@ -262,7 +319,7 @@ export default function adrRecorder(pi: ExtensionAPI) {
 							dir = answer.trim() || "docs/adr";
 						}
 						setRepoAdrDir(s.project.root, dir);
-						s.project = loadProject(s.project.root, configEnv());
+						if (!(await startDiscovery(s, ctx, "automatic")) || !ready(s)) return;
 						say(`ADR folder set to ${dir} in ${REPO_CONFIG_FILE}`);
 					}
 					s.override = true;
@@ -271,11 +328,6 @@ export default function adrRecorder(pi: ExtensionAPI) {
 					if (s.reviewChild) say("This is a review session; the recorder stays off.", "warning");
 					return;
 				}
-				case "off":
-					s.override = false;
-					pi.appendEntry(KEY, { enabled: false });
-					refreshStatus(s, ctx);
-					return;
 				case "note": {
 					if (!rest) return say("Usage: /adr note <decision>", "warning");
 					const file = writeManualNote(s.project, {

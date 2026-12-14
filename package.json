@@ -13,7 +13,7 @@
 	},
 	"pi": {
 		"extensions": [
-			"./src/pi/index.ts"
+			"./index.ts"
 		]
 	},
 	"engines": {
